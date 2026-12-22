@@ -520,17 +520,29 @@ async function startSession(){
 
   setBusy(true);
 
-  /* IMPORTANT:
-     Start GPS tracking in the background.
-     Do not wait for GPS lock before creating session.
-  */
+  /* Get the current GPS location BEFORE asking the server
+     to create a session. The server checks this against
+     the college boundary (50 metres). */
 
   startWatch();
 
-  showMsg(
-    'info',
-    'Starting your verification session… Location will be checked when you scan each QR Code.'
-  );
+  showMsg('info', 'Getting your current location… Please allow GPS and wait.');
+
+  let pos;
+
+  try {
+
+    pos = await getPosition();
+
+  } catch(e) {
+
+    setBusy(false);
+    showMsg('err', e.message || 'Could not receive your location. Please enable Location and try again.');
+    return;
+
+  }
+
+  showMsg('info', 'Location received. Checking whether you are inside the college…');
 
   const r = await api({
 
@@ -539,9 +551,9 @@ async function startSession(){
     floor:Number(floor),
     requestId:uid(),
     gpsError:'',
-    lat:null,
-    lng:null,
-    accuracy:null
+    lat:pos.lat,
+    lng:pos.lng,
+    accuracy:pos.acc
 
   });
 
