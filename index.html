@@ -102,12 +102,16 @@ const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwKaG0GczZ60D3c
 const $ = id => document.getElementById(id);
 const STORE_KEY = 'dcSessionId';
 const LOCKED_TEXT = 'Locked until all 3 QR Codes are verified';
+const DENIED = 'Location permission is required. Please allow location access and try again.';
+const GAP_MS = 10000;
 let session = null, busy = false, pending = null;
 let scanner = null, scanning = false, scanDetected = false, openedAt = 0;
 let cameraQueue = Promise.resolve();
-let gpsWatchId = null, latestPosition = null;
+let gpsWatchId = null, fixes = [], gpsDenied = false;
+let gapUntil = 0, gapTimer = null;
 
 /* Helpers */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 function store(k, v){
   try{ v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); }catch(e){}
 }
@@ -162,10 +166,6 @@ function applyResponse(r){
 }
 
 /* GPS */
-let fixes = [], gpsDenied = false, gapUntil = 0, gapTimer = null;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const DENIED = 'Location permission is required. Please allow location access and try again.';
-
 function rememberPosition(p){
   const f = {lat:p.coords.latitude, lng:p.coords.longitude,
              acc:p.coords.accuracy, timestamp:Date.now()};
@@ -183,8 +183,6 @@ function stopWatch(){
   if(gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
   gpsWatchId = null;
   fixes = [];
-  clearInterval(gapTimer);
-  gapUntil = 0;
 }
 function geoOnce(){
   return new Promise((resolve, reject) => {
@@ -192,6 +190,7 @@ function geoOnce(){
       {enableHighAccuracy:true, timeout:10000, maximumAge:0});
   });
 }
+/* Best reading from the last 5 seconds (and newer than "after") */
 async function getPosition(after = 0){
   if(!('geolocation' in navigator)) throw new Error('This browser does not support location.');
   startWatch();
@@ -210,16 +209,79 @@ async function getPosition(after = 0){
   catch(e){ throw new Error(e.code === 1 ? DENIED : 'Location not received. Please try again.'); }
 }
 
-function startGap(text){
+/* 10 second countdown between scans */
+function stopGap(){
   clearInterval(gapTimer);
-  gapUntil = Date.now() + 10000;
+  gapUntil = 0;
+}
+function startGap(text){
+  stopGap();
+  gapUntil = Date.now() + GAP_MS;
   const tick = () => {
     const left = Math.ceil((gapUntil - Date.now()) / 1000);
-    if(left <= 0){ clearInterval(gapTimer); return showMsg('ok', text + '\nYou can scan now.'); }
+    if(left <= 0){
+      stopGap();
+      return showMsg('ok', text + '\nYou can scan now.');
+    }
     showMsg('info', text + '\nPlease wait ' + left + ' seconds.');
   };
   tick();
   gapTimer = setInterval(tick, 1000);
+}
+
+/* Screen */
+function setBusy(b){
+  busy = b;
+  $('startBtn').disabled = b;
+  render();
+}
+
+function render(){
+  const has = !!session;
+  $('name').disabled = has;
+  $('floor').disabled = has;
+  $('startBtn').hidden = has;
+  $('newBtn').hidden = !has;
+  $('startHint').hidden = has;
+  $('progressCard').hidden = !has;
+  $('retryBtn').hidden = !pending;
+
+  if(!has){
+    $('formBtn').disabled = true;
+    $('formBtn').textContent = LOCKED_TEXT;
+    return;
+  }
+
+  $('name').value = session.name;
+  $('floor').value = String(session.floor);
+  $('who').innerHTML = '<b></b> · ' + floorName(session.floor);
+  $('who').querySelector('b').textContent = session.name;
+
+  const done = session.completed.length;
+  document.querySelectorAll('.bar span').forEach((s, i) => s.classList.toggle('on', i < done));
+  $('progText').textContent = done + ' of 3 verified' +
+    (session.status === 'EXPIRED' ? ' · session expired' : '');
+
+  const wrap = $('qrList');
+  wrap.innerHTML = '';
+  session.route.forEach((q, i) => {
+    const isDone = session.completed.indexOf(q) >= 0;
+    const isNext = session.nextQr === q;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'qr' + (isDone ? ' done' : '') + (isNext ? ' next' : '');
+    b.disabled = !isNext || busy || !!pending;
+    b.innerHTML =
+      '<span class="step">' + (i + 1) + '</span>' +
+      '<span class="name">QR Code ' + q + '</span>' +
+      '<span class="tag">' + (isDone ? '✔ Verified' : isNext ? 'Tap to scan' : 'Locked') + '</span>';
+    b.addEventListener('click', () => openScanner(q));
+    wrap.appendChild(b);
+  });
+
+  const complete = session.status === 'COMPLETED' && !!session.formUrl;
+  $('formBtn').disabled = !complete;
+  $('formBtn').textContent = complete ? 'Open Google Form' : LOCKED_TEXT;
 }
 
 /* Start session */
@@ -231,7 +293,6 @@ async function startSession(){
   if(floor === '') return showMsg('err', 'Please select your assigned floor.');
 
   setBusy(true);
-  startWatch();
   showMsg('info', 'Checking your location…');
 
   let pos;
@@ -333,7 +394,7 @@ async function onDecoded(text){
   scanDetected = true;
   const current = scanner;
   showMsg('info', 'QR detected. Hold steady…');
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  await sleep(1500);
   if(!scanning || current !== scanner) return;
   await stopScanner();
   submitScan(text);
@@ -365,7 +426,20 @@ async function sendPending(){
   if(!pending) return;
   setBusy(true);
   showMsg('info', 'Verifying…');
-  const r = await api(pending);
+  pending.retry = true;
+  let r = await api(pending);
+
+  /* Weak GPS: take a fresh reading and try again, up to 4 times */
+  for(let i = 1; r.code === 'GPS_RETRY' && i <= 4; i++){
+    showMsg('info', 'Improving GPS… please stay near the QR (' + i + '/4)');
+    await sleep(2000);
+    try{
+      const p = await getPosition(Date.now());
+      Object.assign(pending, {lat:p.lat, lng:p.lng, accuracy:p.acc});
+    }catch(e){}
+    pending.retry = i < 4;
+    r = await api(pending);
+  }
 
   if(r.code === 'NETWORK'){
     setBusy(false);
@@ -376,6 +450,7 @@ async function sendPending(){
   pending = null;
   setBusy(false);
   applyResponse(r);
+  if(r.ok && session && session.status === 'ACTIVE') return startGap(r.message);
   showMsg(r.ok ? 'ok' : 'err',
     !r.ok && gpsError && r.code === 'GPS_MISSING' ? gpsError : r.message);
 }
@@ -383,6 +458,7 @@ async function sendPending(){
 /* Photo fallback */
 async function scanFromPhoto(file){
   if(!file) return;
+  if(Date.now() < gapUntil){ $('fileIn').value = ''; return; }
   try{
     const text = await queueCamera(async () => {
       await releaseScanner();
@@ -414,7 +490,7 @@ $('newBtn').addEventListener('click', async () => {
      !confirm('Start a new session? Your current progress will be left incomplete.')) return;
   await closeScanner();
   stopWatch();
-  latestPosition = null;
+  stopGap();
   session = null;
   pending = null;
   store(STORE_KEY, null);
