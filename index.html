@@ -162,103 +162,64 @@ function applyResponse(r){
 }
 
 /* GPS */
+let fixes = [], gpsDenied = false, gapUntil = 0, gapTimer = null;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const DENIED = 'Location permission is required. Please allow location access and try again.';
+
 function rememberPosition(p){
-  latestPosition = {
-    lat:p.coords.latitude, lng:p.coords.longitude,
-    acc:p.coords.accuracy, timestamp:Date.now()
-  };
-  return latestPosition;
+  const f = {lat:p.coords.latitude, lng:p.coords.longitude,
+             acc:p.coords.accuracy, timestamp:Date.now()};
+  fixes = fixes.filter(x => f.timestamp - x.timestamp < 10000).concat(f);
+  return f;
 }
 function startWatch(){
   if(!('geolocation' in navigator) || gpsWatchId !== null) return;
-  gpsWatchId = navigator.geolocation.watchPosition(
-    rememberPosition, () => {}, {enableHighAccuracy:true, maximumAge:0});
+  gpsDenied = false;
+  gpsWatchId = navigator.geolocation.watchPosition(rememberPosition,
+    e => { if(e.code === 1) gpsDenied = true; },
+    {enableHighAccuracy:true, maximumAge:0});
 }
 function stopWatch(){
-  if(gpsWatchId !== null){
-    navigator.geolocation.clearWatch(gpsWatchId);
-    gpsWatchId = null;
-  }
+  if(gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
+  gpsWatchId = null;
+  fixes = [];
+  clearInterval(gapTimer);
+  gapUntil = 0;
 }
-function geoOnce(opts){
+function geoOnce(){
   return new Promise((resolve, reject) => {
-    navigator.geolocation.getCurrentPosition(
-      p => resolve(rememberPosition(p)), reject, opts);
+    navigator.geolocation.getCurrentPosition(p => resolve(rememberPosition(p)), reject,
+      {enableHighAccuracy:true, timeout:10000, maximumAge:0});
   });
 }
-async function getPosition(){
+async function getPosition(after = 0){
   if(!('geolocation' in navigator)) throw new Error('This browser does not support location.');
-  const denied = 'Location permission is required. Please allow location access and try again.';
-
-  /* Reuse a fix under 4 seconds old with accuracy within 20 m */
-  if(latestPosition && Date.now() - latestPosition.timestamp < 4000 && latestPosition.acc <= 20){
-    return latestPosition;
+  startWatch();
+  geoOnce().catch(e => { if(e.code === 1) gpsDenied = true; });
+  const best = () => fixes
+    .filter(f => f.timestamp > after && Date.now() - f.timestamp < 5000)
+    .sort((a, b) => a.acc - b.acc)[0];
+  for(let i = 0; i < 12; i++){
+    const f = best();
+    if(f && (f.acc <= 25 || (i >= 6 && f.acc <= 40))) return f;
+    if(gpsDenied){ stopWatch(); throw new Error(DENIED); }
+    await sleep(500);
   }
-  try{
-    return await geoOnce({enableHighAccuracy:true, timeout:15000, maximumAge:0});
-  }catch(e){
-    if(e.code === 1) throw new Error(denied);
-    try{
-      return await geoOnce({enableHighAccuracy:false, timeout:10000, maximumAge:0});
-    }catch(e2){
-      throw new Error(e2.code === 1 ? denied : 'Location not received. Please try again.');
-    }
-  }
+  if(best()) return best();
+  try{ return await geoOnce(); }
+  catch(e){ throw new Error(e.code === 1 ? DENIED : 'Location not received. Please try again.'); }
 }
 
-/* Screen */
-function setBusy(b){
-  busy = b;
-  $('startBtn').disabled = b;
-  render();
-}
-
-function render(){
-  const has = !!session;
-  $('name').disabled = has;
-  $('floor').disabled = has;
-  $('startBtn').hidden = has;
-  $('newBtn').hidden = !has;
-  $('startHint').hidden = has;
-  $('progressCard').hidden = !has;
-  $('retryBtn').hidden = !pending;
-
-  if(!has){
-    $('formBtn').disabled = true;
-    $('formBtn').textContent = LOCKED_TEXT;
-    return;
-  }
-
-  $('name').value = session.name;
-  $('floor').value = String(session.floor);
-  $('who').innerHTML = '<b></b> · ' + floorName(session.floor);
-  $('who').querySelector('b').textContent = session.name;
-
-  const done = session.completed.length;
-  document.querySelectorAll('.bar span').forEach((s, i) => s.classList.toggle('on', i < done));
-  $('progText').textContent = done + ' of 3 verified' +
-    (session.status === 'EXPIRED' ? ' · session expired' : '');
-
-  const wrap = $('qrList');
-  wrap.innerHTML = '';
-  session.route.forEach((q, i) => {
-    const isDone = session.completed.indexOf(q) >= 0;
-    const isNext = session.nextQr === q;
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'qr' + (isDone ? ' done' : '') + (isNext ? ' next' : '');
-    b.disabled = !isNext || busy || !!pending;
-    b.innerHTML =
-      '<span class="step">' + (i + 1) + '</span>' +
-      '<span class="name">QR Code ' + q + '</span>' +
-      '<span class="tag">' + (isDone ? '✔ Verified' : isNext ? 'Tap to scan' : 'Locked') + '</span>';
-    b.addEventListener('click', () => openScanner(q));
-    wrap.appendChild(b);
-  });
-
-  const complete = session.status === 'COMPLETED' && !!session.formUrl;
-  $('formBtn').disabled = !complete;
-  $('formBtn').textContent = complete ? 'Open Google Form' : LOCKED_TEXT;
+function startGap(text){
+  clearInterval(gapTimer);
+  gapUntil = Date.now() + 10000;
+  const tick = () => {
+    const left = Math.ceil((gapUntil - Date.now()) / 1000);
+    if(left <= 0){ clearInterval(gapTimer); return showMsg('ok', text + '\nYou can scan now.'); }
+    showMsg('info', text + '\nPlease wait ' + left + ' seconds.');
+  };
+  tick();
+  gapTimer = setInterval(tick, 1000);
 }
 
 /* Start session */
@@ -336,7 +297,8 @@ function cameraError(err){
 }
 
 async function openScanner(q){
-  if(busy || pending) return;
+  if(busy || pending || Date.now() < gapUntil) return;
+  startWatch();
   $('scanTitle').textContent = 'Scan QR Code ' + q;
   $('scannerCard').hidden = false;
   $('scannerCard').scrollIntoView({behavior:'smooth', block:'start'});
