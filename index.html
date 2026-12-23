@@ -104,6 +104,7 @@ const STORE_KEY = 'dcSessionId';
 const LOCKED_TEXT = 'Locked until all 3 QR Codes are verified';
 let session = null, busy = false, pending = null;
 let scanner = null, scanning = false, scanDetected = false, openedAt = 0;
+let cameraQueue = Promise.resolve();
 let gpsWatchId = null, latestPosition = null;
 
 /* Helpers */
@@ -290,23 +291,38 @@ async function startSession(){
 }
 
 /* Camera scanner */
-function getScanner(){
+function newScanner(){
   if(typeof Html5Qrcode === 'undefined'){
     throw new Error('Scanner did not load. Check your internet and reload the page.');
   }
-  if(!scanner){
-    scanner = new Html5Qrcode('reader', {
-      formatsToSupport:[Html5QrcodeSupportedFormats.QR_CODE], verbose:false
-    });
-  }
-  return scanner;
+  return new Html5Qrcode('reader', {
+    formatsToSupport:[Html5QrcodeSupportedFormats.QR_CODE], verbose:false
+  });
 }
 
-async function stopScanner(){
+/* Run camera actions one at a time, so start and stop never overlap */
+function queueCamera(task){
+  const run = cameraQueue.then(task);
+  cameraQueue = run.catch(() => {});
+  return run;
+}
+
+/* Fully stop and discard the current scanner */
+async function releaseScanner(){
   scanning = false;
   scanDetected = false;
   openedAt = 0;
-  try{ if(scanner) await scanner.stop(); }catch(e){}
+  const s = scanner;
+  scanner = null;
+  if(!s) return;
+  try{ if(s.isScanning) await s.stop(); }catch(e){}
+  try{ s.clear(); }catch(e){}
+  $('reader').innerHTML = '';
+}
+
+function stopScanner(){
+  scanning = false;
+  return queueCamera(releaseScanner);
 }
 
 function cameraError(err){
@@ -327,22 +343,24 @@ async function openScanner(q){
   showMsg('info', 'Point the camera at QR Code ' + q + '.');
 
   try{
-    const s = getScanner();
-    scanDetected = false;
-    openedAt = 0;
-    await s.start(
-      {facingMode:'environment'},
-      {fps:10, qrbox:(w, h) => {
-        const side = Math.floor(Math.min(w, h) * 0.7);
-        return {width:side, height:side};
-      }},
-      onDecoded,
-      () => {}
-    );
-    scanning = true;
-    openedAt = Date.now();
+    await queueCamera(async () => {
+      await releaseScanner();
+      const s = newScanner();
+      scanner = s;
+      await s.start(
+        {facingMode:'environment'},
+        {fps:10, qrbox:(w, h) => {
+          const side = Math.floor(Math.min(w, h) * 0.7);
+          return {width:side, height:side};
+        }},
+        onDecoded,
+        () => {}
+      );
+      scanning = true;
+      openedAt = Date.now();
+    });
   }catch(err){
-    scanning = false;
+    await stopScanner();
     cameraError(err);
   }
 }
@@ -351,16 +369,17 @@ async function onDecoded(text){
   /* 2 second camera warm-up */
   if(!scanning || !openedAt || Date.now() - openedAt < 2000 || scanDetected) return;
   scanDetected = true;
+  const current = scanner;
   showMsg('info', 'QR detected. Hold steady…');
   await new Promise(resolve => setTimeout(resolve, 1500));
-  if(!scanning) return;
+  if(!scanning || current !== scanner) return;
   await stopScanner();
   submitScan(text);
 }
 
 async function closeScanner(){
-  await stopScanner();
   $('scannerCard').hidden = true;
+  await stopScanner();
 }
 
 /* Submit scan */
@@ -403,8 +422,16 @@ async function sendPending(){
 async function scanFromPhoto(file){
   if(!file) return;
   try{
-    await stopScanner();
-    submitScan(await getScanner().scanFile(file, false));
+    const text = await queueCamera(async () => {
+      await releaseScanner();
+      scanner = newScanner();
+      try{
+        return await scanner.scanFile(file, false);
+      }finally{
+        await releaseScanner();
+      }
+    });
+    submitScan(text);
   }catch(e){
     showMsg('err', 'No QR Code found in that photo. Please try again.');
   }finally{
