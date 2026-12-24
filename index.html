@@ -441,7 +441,7 @@ async function sendPending(){
     r = await api(pending);
   }
 
-  if(r.code === 'NETWORK'){
+    if(r.code === 'NETWORK' || r.code === 'SERVER_ERROR'){
     setBusy(false);
     return showMsg('err', r.message + '\nYour scan is kept. Tap “Retry sending last scan”.');
   }
