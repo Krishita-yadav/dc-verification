@@ -103,7 +103,7 @@ const $ = id => document.getElementById(id);
 const STORE_KEY = 'dcSessionId';
 const LOCKED_TEXT = 'Locked until all 3 QR Codes are verified';
 const DENIED = 'Location permission is required. Please allow location access and try again.';
-const GAP_MS = 10000;
+const GAP_MS = 15000;
 let session = null, busy = false, pending = null;
 let scanner = null, scanning = false, scanDetected = false, openedAt = 0;
 let cameraQueue = Promise.resolve();
@@ -209,7 +209,7 @@ async function getPosition(after = 0){
   catch(e){ throw new Error(e.code === 1 ? DENIED : 'Location not received. Please try again.'); }
 }
 
-/* 10 second countdown between scans */
+/* 15 second countdown between scans */
 function stopGap(){
   clearInterval(gapTimer);
   gapUntil = 0;
@@ -441,7 +441,7 @@ async function sendPending(){
     r = await api(pending);
   }
 
-    if(r.code === 'NETWORK' || r.code === 'SERVER_ERROR'){
+  if(r.code === 'NETWORK' || r.code === 'SERVER_ERROR'){
     setBusy(false);
     return showMsg('err', r.message + '\nYour scan is kept. Tap “Retry sending last scan”.');
   }
